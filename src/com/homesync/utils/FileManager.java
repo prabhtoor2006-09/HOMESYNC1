@@ -11,17 +11,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 
-/**
- * FileManager - reusable file operations for the whole HOMESYNC project.
- *
- * Every record is one line of text. Fields are separated by a comma.
- * The FIRST field of a line is its "key" (for example the device ID).
- *
- * All methods are static and synchronized. Several threads (the menu thread,
- * the auto-backup thread, the energy monitor thread) may touch files at the
- * same time. "synchronized" makes sure only one thread uses FileManager at a
- * time, so two threads can never write the same file together.
- */
+
 public class FileManager {
 
     // ---- Data file locations (relative to the project folder) ----

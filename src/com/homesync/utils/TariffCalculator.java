@@ -2,15 +2,7 @@ package com.homesync.utils;
 
 import com.homesync.model.EnergyRecord;
 
-/**
- * TariffCalculator - turns energy (kWh) into an estimated electricity cost.
- *
- * Formula used:  Cost = kWh x tariff per kWh
- *
- * The tariff is NOT fixed: it is passed in the constructor or changed with
- * setTariffPerKwh(). DEFAULT_TARIFF_PER_KWH is only the starting value
- * (the sample rate from the project brief: Rs. 8 per unit).
- */
+
 public class TariffCalculator {
 
     public static final double DEFAULT_TARIFF_PER_KWH = 8.0;

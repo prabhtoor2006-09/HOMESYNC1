@@ -1,172 +1,43 @@
 package com.homesync.service;
 
-import com.homesync.model.Device;
-import com.homesync.utils.FileManager;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
+import com.homesync.data.Database;
+import com.homesync.model.*;
+import java.sql.*;
+import java.util.*;
 
-
-/**
- * DeviceRepository - saves and loads the EXISTING Device objects.
- *
- * File: data/devices.csv      Format (4 fields):  id,type,name,status
- * Example:                    1,Light,Living Room Light,ON
- *
- * "type" is the class name (Light, AC, Fan or Device). On loading, the
- * existing DeviceFactory is used to build the right object. No new Device
- * class is created here.
- */
 public class DeviceRepository {
+    public DeviceRepository() { Database.initialize(); }
+    public DeviceRepository(String ignoredLegacyPath) { this(); }
 
-    private static final int FIELD_COUNT = 4;
-
-    private final String filePath;
-
-    public DeviceRepository() {
-        this(FileManager.DEVICES_FILE);
+    public boolean saveDevice(Device d) {
+        if (d == null) return false;
+        String sql = "INSERT INTO devices(device_id,device_type,device_name,is_on) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE device_type=VALUES(device_type),device_name=VALUES(device_name),is_on=VALUES(is_on)";
+        try (Connection c=Database.getConnection(); PreparedStatement p=c.prepareStatement(sql)) {
+            p.setInt(1,d.getDeviceId()); p.setString(2,d.getClass().getSimpleName()); p.setString(3,d.getDeviceName()); p.setBoolean(4,d.isOn()); p.executeUpdate(); return true;
+        } catch(SQLException e) { System.err.println("Saving device failed: "+e.getMessage()); return false; }
     }
-
-    public DeviceRepository(String filePath) {
-        this.filePath = filePath;
-    }
-
-    // ---------------------------------------------------------------- SAVE
-
-    /** Saves one device: updates its line if the ID exists, otherwise appends. */
-    public boolean saveDevice(Device device) {
-        if (device == null) {
-            return false;
-        }
-        String line = toLine(device);
-        String key = String.valueOf(device.getDeviceId());
-
-        if (FileManager.containsKey(filePath, key)) {
-            return FileManager.updateLine(filePath, key, line);   // no duplicate IDs
-        }
-        return FileManager.appendLine(filePath, line);
-    }
-
-    /** Replaces the whole file with the given devices (removed devices disappear). */
     public boolean saveAll(List<Device> devices) {
-        List<String> lines = new ArrayList<>();
-        for (Device device : devices) {
-            lines.add(toLine(device));
-        }
-        return FileManager.writeLines(filePath, lines);
+        String sql="INSERT INTO devices(device_id,device_type,device_name,is_on) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE device_type=VALUES(device_type),device_name=VALUES(device_name),is_on=VALUES(is_on)";
+        try(Connection c=Database.getConnection();PreparedStatement p=c.prepareStatement(sql)){
+            for(Device d:devices){p.setInt(1,d.getDeviceId());p.setString(2,d.getClass().getSimpleName());p.setString(3,d.getDeviceName());p.setBoolean(4,d.isOn());p.addBatch();}
+            p.executeBatch();return true;
+        }catch(SQLException e){System.err.println("Saving devices failed: "+e.getMessage());return false;}
     }
-
-    // ---------------------------------------------------------------- LOAD
-
-    /** Loads every valid device. Invalid or duplicate lines are skipped. */
-    public ArrayList<Device> loadDevices() {
-        ArrayList<Device> devices = new ArrayList<>();
-        Set<Integer> usedIds = new HashSet<>();
-        int skipped = 0;
-
-        for (String line : FileManager.readLines(filePath)) {
-            Device device = parseDevice(line);
-            if (device == null || !usedIds.add(device.getDeviceId())) {
-                skipped++;
-            } else {
-                devices.add(device);
-            }
-        }
-
-        if (skipped > 0) {
-            System.out.println("Device file: skipped " + skipped + " invalid or duplicate record(s).");
-        }
-        return devices;
+    private Device map(ResultSet r)throws SQLException {
+        int id=r.getInt("device_id"); String type=r.getString("device_type");
+        Device d;
+        switch(type){case "Light": d=DeviceFactory.createDevice(1,id,r.getString("device_name"));break;case "AC":d=DeviceFactory.createDevice(2,id,r.getString("device_name"));break;case "Fan":d=DeviceFactory.createDevice(3,id,r.getString("device_name"));break;default:d=new Device(id,r.getString("device_name"));}
+        if(r.getBoolean("is_on")) d.turnOn(); return d;
     }
-
-    /** Puts saved devices into a DeviceManager (IDs already there are not added again). */
-    public int restoreInto(DeviceManager manager) {
-        int restored = 0;
-        for (Device device : loadDevices()) {
-            if (manager.searchDevice(device.getDeviceId()) == null) {
-                manager.addDevice(device);
-                restored++;
-            }
-        }
-        return restored;
+    public ArrayList<Device> loadDevices(){
+        ArrayList<Device> out=new ArrayList<>();
+        try(Connection c=Database.getConnection(); Statement s=c.createStatement(); ResultSet r=s.executeQuery("SELECT * FROM devices ORDER BY device_id")){while(r.next())out.add(map(r));}
+        catch(SQLException e){System.err.println("Loading devices failed: "+e.getMessage());} return out;
     }
-
-    // -------------------------------------------------------------- SEARCH
-
-    public Device findDevice(int deviceId) {
-        String line = FileManager.findLine(filePath, String.valueOf(deviceId));
-        return (line == null) ? null : parseDevice(line);
-    }
-
-    public ArrayList<Device> searchByName(String keyword) {
-        ArrayList<Device> matches = new ArrayList<>();
-        for (String line : FileManager.searchLines(filePath, 2, keyword)) {
-            Device device = parseDevice(line);
-            if (device != null) {
-                matches.add(device);
-            }
-        }
-        return matches;
-    }
-
-    // ------------------------------------------------------ UPDATE / DELETE
-
-    public boolean updateDevice(Device device) {
-        return FileManager.updateLine(filePath, String.valueOf(device.getDeviceId()), toLine(device));
-    }
-
-    public boolean deleteDevice(int deviceId) {
-        return FileManager.deleteLine(filePath, String.valueOf(deviceId));
-    }
-
-    public int countSavedDevices() {
-        return FileManager.countLines(filePath);
-    }
-
-    // ------------------------------------------------------------- HELPERS
-
-    private String toLine(Device device) {
-        return device.getDeviceId() + "," + device.getClass().getSimpleName() + ","
-                + FileManager.cleanText(device.getDeviceName()) + "," + (device.isOn() ? "ON" : "OFF");
-    }
-
-    /** Returns null when the line is invalid. */
-    private Device parseDevice(String line) {
-        if (!FileManager.isValidRecord(line, FIELD_COUNT)) {
-            return null;
-        }
-
-        String[] fields = FileManager.splitFields(line);
-        int id;
-        try {
-            id = Integer.parseInt(fields[0]);
-        } catch (NumberFormatException e) {
-            return null;
-        }
-        if (id <= 0) {
-            return null;
-        }
-
-        // Existing DeviceFactory codes: 1 = Light, 2 = AC, 3 = Fan
-        Device device;
-        switch (fields[1]) {
-            case "Light":
-                device = DeviceFactory.createDevice(1, id, fields[2]);
-                break;
-            case "AC":
-                device = DeviceFactory.createDevice(2, id, fields[2]);
-                break;
-            case "Fan":
-                device = DeviceFactory.createDevice(3, id, fields[2]);
-                break;
-            default:
-                device = new Device(id, fields[2]);
-        }
-
-        if (fields[3].equalsIgnoreCase("ON")) {
-            device.turnOn();     // restores the saved status
-        }
-        return device;
-    }
+    public int restoreInto(DeviceManager m){int n=0;for(Device d:loadDevices())if(m.searchDevice(d.getDeviceId())==null){m.addDevice(d);n++;}return n;}
+    public Device findDevice(int id){try(Connection c=Database.getConnection();PreparedStatement p=c.prepareStatement("SELECT * FROM devices WHERE device_id=?")){p.setInt(1,id);try(ResultSet r=p.executeQuery()){return r.next()?map(r):null;}}catch(SQLException e){System.err.println(e.getMessage());return null;}}
+    public ArrayList<Device> searchByName(String k){ArrayList<Device>a=new ArrayList<>();try(Connection c=Database.getConnection();PreparedStatement p=c.prepareStatement("SELECT * FROM devices WHERE LOWER(device_name) LIKE ?")){p.setString(1,"%"+k.toLowerCase()+"%");try(ResultSet r=p.executeQuery()){while(r.next())a.add(map(r));}}catch(SQLException e){System.err.println(e.getMessage());}return a;}
+    public boolean updateDevice(Device d){return saveDevice(d);}
+    public boolean deleteDevice(int id){try(Connection c=Database.getConnection();PreparedStatement p=c.prepareStatement("DELETE FROM devices WHERE device_id=?")){p.setInt(1,id);return p.executeUpdate()>0;}catch(SQLException e){System.err.println(e.getMessage());return false;}}
+    public int countSavedDevices(){try(Connection c=Database.getConnection();Statement s=c.createStatement();ResultSet r=s.executeQuery("SELECT COUNT(*) FROM devices")){r.next();return r.getInt(1);}catch(SQLException e){return 0;}}
 }

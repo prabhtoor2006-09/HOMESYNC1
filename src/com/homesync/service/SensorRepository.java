@@ -1,197 +1,27 @@
 package com.homesync.service;
 
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.Set;
+import com.homesync.data.Database;
+import com.homesync.model.*;
+import java.sql.*;
+import java.util.*;
 
-import com.homesync.model.BrightnessSensor;
-import com.homesync.model.MotionSensor;
-import com.homesync.model.Sensor;
-import com.homesync.model.TemperatureSensor;
-import com.homesync.utils.FileManager;
-import com.homesync.utils.SensorValidator;
-
-/**
- * SensorRepository - saves and loads Anshul's EXISTING Sensor objects.
- *
- * File   : data/sensors.csv
- * Format : id,type,name,room,reading,active,lastSaved          (7 fields)
- * Example: 1,TemperatureSensor,Hall Thermostat,Hall,29.5,true,2026-11-25T14:03:22
- *
- * "type" is the class name (TemperatureSensor, MotionSensor, BrightnessSensor).
- * On loading, the matching Anshul class is created with its own constructor,
- * then setCurrentReading() and setActive() restore the saved values.
- * No new Sensor class is created here.
- *
- * Known limitation: MotionSensor keeps its "motionDetected" flag private with
- * no setter, so after loading, isMotionDetected() is false until the next
- * updateReading(). The saved numeric reading (1 or 0) is still restored.
- */
 public class SensorRepository {
-
-    private static final int FIELD_COUNT = 7;
-
-    private final String filePath;
-
-    public SensorRepository() {
-        this(FileManager.SENSORS_FILE);
+    public SensorRepository(){Database.initialize();}
+    public SensorRepository(String ignoredLegacyPath){this();}
+    public boolean saveSensor(Sensor s){
+        if(s==null||s.getSensorId()<=0)return false;
+        String q="INSERT INTO sensors(sensor_id,sensor_type,sensor_name,room_name,reading,active) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE sensor_type=VALUES(sensor_type),sensor_name=VALUES(sensor_name),room_name=VALUES(room_name),reading=VALUES(reading),active=VALUES(active)";
+        try(Connection c=Database.getConnection();PreparedStatement p=c.prepareStatement(q)){p.setInt(1,s.getSensorId());p.setString(2,s.getClass().getSimpleName());p.setString(3,s.getSensorName());p.setString(4,s.getRoomName());p.setDouble(5,s.getCurrentReading());p.setBoolean(6,s.isActive());p.executeUpdate();return true;}catch(SQLException e){System.err.println("Saving sensor failed: "+e.getMessage());return false;}
     }
-
-    public SensorRepository(String filePath) {
-        this.filePath = filePath;
-    }
-
-    // ---------------------------------------------------------------- SAVE
-
-    /** Saves one sensor: updates its line if the ID exists, otherwise appends. */
-    public boolean saveSensor(Sensor sensor) {
-        if (sensor == null || !SensorValidator.isValidId(sensor.getSensorId())) {
-            return false;
-        }
-        String line = toLine(sensor);
-        String key = String.valueOf(sensor.getSensorId());
-
-        if (FileManager.containsKey(filePath, key)) {
-            return FileManager.updateLine(filePath, key, line);   // no duplicate IDs
-        }
-        return FileManager.appendLine(filePath, line);
-    }
-
-    /** Replaces the whole file with the given sensors (removed sensors disappear). */
-    public boolean saveAll(ArrayList<Sensor> sensors) {
-        ArrayList<String> lines = new ArrayList<>();
-        for (Sensor sensor : sensors) {
-            lines.add(toLine(sensor));
-        }
-        return FileManager.writeLines(filePath, lines);
-    }
-
-    // ---------------------------------------------------------------- LOAD
-
-    /** Loads every valid sensor. Invalid or duplicate lines are skipped. */
-    public ArrayList<Sensor> loadSensors() {
-        ArrayList<Sensor> sensors = new ArrayList<>();
-        Set<Integer> usedIds = new HashSet<>();
-        int skipped = 0;
-
-        for (String line : FileManager.readLines(filePath)) {
-            Sensor sensor = parseSensor(line);
-            if (sensor == null || !usedIds.add(sensor.getSensorId())) {
-                skipped++;
-            } else {
-                sensors.add(sensor);
-            }
-        }
-
-        if (skipped > 0) {
-            System.out.println("Sensor file: skipped " + skipped + " invalid or duplicate record(s).");
-        }
-        return sensors;
-    }
-
-    /** Puts saved sensors into a SensorManager (IDs already there are not added again). */
-    public int restoreInto(SensorManager manager) {
-        int restored = 0;
-        for (Sensor sensor : loadSensors()) {
-            if (manager.searchSensor(sensor.getSensorId()) == null) {
-                manager.addSensor(sensor);
-                restored++;
-            }
-        }
-        return restored;
-    }
-
-    // -------------------------------------------------------------- SEARCH
-
-    public Sensor findSensor(int sensorId) {
-        String line = FileManager.findLine(filePath, String.valueOf(sensorId));
-        return (line == null) ? null : parseSensor(line);
-    }
-
-    /** Sensors whose saved line contains the keyword (name, room, type ...). */
-    public ArrayList<Sensor> searchSensors(String keyword) {
-        ArrayList<Sensor> matches = new ArrayList<>();
-        for (String line : FileManager.searchLines(filePath, keyword)) {
-            Sensor sensor = parseSensor(line);
-            if (sensor != null) {
-                matches.add(sensor);
-            }
-        }
-        return matches;
-    }
-
-    // ------------------------------------------------------ UPDATE / DELETE
-
-    public boolean updateSensor(Sensor sensor) {
-        return FileManager.updateLine(filePath, String.valueOf(sensor.getSensorId()), toLine(sensor));
-    }
-
-    /** Changes only the saved reading of one sensor. */
-    public boolean updateReading(int sensorId, double newReading) {
-        Sensor sensor = findSensor(sensorId);
-        if (sensor == null || !Double.isFinite(newReading)) {
-            return false;
-        }
-        sensor.setCurrentReading(newReading);
-        return updateSensor(sensor);
-    }
-
-    public boolean deleteSensor(int sensorId) {
-        return FileManager.deleteLine(filePath, String.valueOf(sensorId));
-    }
-
-    public int countSavedSensors() {
-        return FileManager.countLines(filePath);
-    }
-
-    // ------------------------------------------------------------- HELPERS
-
-    private String toLine(Sensor sensor) {
-        String time = LocalDateTime.now().withNano(0).format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
-        return sensor.getSensorId() + "," + sensor.getClass().getSimpleName() + ","
-                + FileManager.cleanText(sensor.getSensorName()) + ","
-                + FileManager.cleanText(sensor.getRoomName()) + ","
-                + sensor.getCurrentReading() + "," + sensor.isActive() + "," + time;
-    }
-
-    /** Returns null when the line is invalid. */
-    private Sensor parseSensor(String line) {
-        if (!FileManager.isValidRecord(line, FIELD_COUNT)) {
-            return null;
-        }
-
-        String[] fields = FileManager.splitFields(line);
-        int id;
-        double reading;
-        try {
-            id = Integer.parseInt(fields[0]);
-            reading = Double.parseDouble(fields[4]);
-        } catch (NumberFormatException e) {
-            return null;
-        }
-        if (!SensorValidator.isValidId(id) || !Double.isFinite(reading)) {
-            return null;
-        }
-
-        Sensor sensor;
-        switch (fields[1]) {
-            case "TemperatureSensor":
-                sensor = new TemperatureSensor(id, fields[2], fields[3]);
-                break;
-            case "MotionSensor":
-                sensor = new MotionSensor(id, fields[2], fields[3]);
-                break;
-            case "BrightnessSensor":
-                sensor = new BrightnessSensor(id, fields[2], fields[3]);
-                break;
-            default:
-                return null;      // unknown sensor type
-        }
-
-        sensor.setCurrentReading(reading);
-        sensor.setActive(fields[5].equalsIgnoreCase("true"));
-        return sensor;
-    }
+    public boolean saveAll(ArrayList<Sensor> list){try(Connection c=Database.getConnection()){c.setAutoCommit(false);try(Statement s=c.createStatement()){s.executeUpdate("DELETE FROM sensors");}for(Sensor x:list)saveSensorOn(c,x);c.commit();return true;}catch(SQLException e){System.err.println("Saving sensors failed: "+e.getMessage());return false;}}
+    private void saveSensorOn(Connection c,Sensor s)throws SQLException{try(PreparedStatement p=c.prepareStatement("INSERT INTO sensors VALUES(?,?,?,?,?,?)")){p.setInt(1,s.getSensorId());p.setString(2,s.getClass().getSimpleName());p.setString(3,s.getSensorName());p.setString(4,s.getRoomName());p.setDouble(5,s.getCurrentReading());p.setBoolean(6,s.isActive());p.executeUpdate();}}
+    private Sensor map(ResultSet r)throws SQLException{int id=r.getInt("sensor_id");String t=r.getString("sensor_type");Sensor s;switch(t){case "TemperatureSensor":s=new TemperatureSensor(id,r.getString("sensor_name"),r.getString("room_name"));break;case "MotionSensor":s=new MotionSensor(id,r.getString("sensor_name"),r.getString("room_name"));break;case "BrightnessSensor":s=new BrightnessSensor(id,r.getString("sensor_name"),r.getString("room_name"));break;default:return null;}s.setCurrentReading(r.getDouble("reading"));s.setActive(r.getBoolean("active"));return s;}
+    public ArrayList<Sensor> loadSensors(){ArrayList<Sensor>a=new ArrayList<>();try(Connection c=Database.getConnection();Statement s=c.createStatement();ResultSet r=s.executeQuery("SELECT * FROM sensors ORDER BY sensor_id")){while(r.next()){Sensor x=map(r);if(x!=null)a.add(x);}}catch(SQLException e){System.err.println("Loading sensors failed: "+e.getMessage());}return a;}
+    public int restoreInto(SensorManager m){int n=0;for(Sensor s:loadSensors())if(m.searchSensor(s.getSensorId())==null){m.addSensor(s);n++;}return n;}
+    public Sensor findSensor(int id){try(Connection c=Database.getConnection();PreparedStatement p=c.prepareStatement("SELECT * FROM sensors WHERE sensor_id=?")){p.setInt(1,id);try(ResultSet r=p.executeQuery()){return r.next()?map(r):null;}}catch(SQLException e){return null;}}
+    public ArrayList<Sensor> searchSensors(String k){ArrayList<Sensor>a=new ArrayList<>();try(Connection c=Database.getConnection();PreparedStatement p=c.prepareStatement("SELECT * FROM sensors WHERE LOWER(sensor_name) LIKE ? OR LOWER(room_name) LIKE ? OR LOWER(sensor_type) LIKE ?")){String v="%"+k.toLowerCase()+"%";p.setString(1,v);p.setString(2,v);p.setString(3,v);try(ResultSet r=p.executeQuery()){while(r.next())a.add(map(r));}}catch(SQLException e){System.err.println(e.getMessage());}return a;}
+    public boolean updateSensor(Sensor s){return saveSensor(s);}
+    public boolean updateReading(int id,double value){Sensor s=findSensor(id);if(s==null||!Double.isFinite(value))return false;s.setCurrentReading(value);return saveSensor(s);}
+    public boolean deleteSensor(int id){try(Connection c=Database.getConnection();PreparedStatement p=c.prepareStatement("DELETE FROM sensors WHERE sensor_id=?")){p.setInt(1,id);return p.executeUpdate()>0;}catch(SQLException e){return false;}}
+    public int countSavedSensors(){try(Connection c=Database.getConnection();Statement s=c.createStatement();ResultSet r=s.executeQuery("SELECT COUNT(*) FROM sensors")){r.next();return r.getInt(1);}catch(SQLException e){return 0;}}
 }

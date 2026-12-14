@@ -1,151 +1,52 @@
 package com.homesync.service;
 
-import com.homesync.utils.FileManager;
+import com.homesync.data.Database;
+import java.sql.*;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.LinkedList;
-import java.util.List;
-import java.util.ListIterator;
+import java.util.*;
 
-/**
- * ActivityLog - records important events, in memory AND in data/activity_log.txt.
- *
- * HOW OTHER MODULES USE IT (one line):
- *     ActivityLog.getInstance().log("SENSOR_UPDATE", "Hall temperature = 29.5");
- * or one of the ready-made helpers, e.g.
- *     ActivityLog.getInstance().logAutomationTriggered("Turn fan ON above 30C");
- *
- * File line format:  yyyy-MM-dd HH:mm:ss | EVENT_TYPE | details
- *
- * Collection used: LinkedList. New events are added at the end and the oldest
- * is removed from the front when the list is full - both are cheap on a LinkedList.
- *
- * Methods are synchronized because several threads may log at the same time.
- */
 public class ActivityLog {
-
-    private static final int MAX_HISTORY_IN_MEMORY = 100;
-    private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-
+    private static final int MAX_HISTORY_IN_MEMORY=100;
+    private static final DateTimeFormatter FORMAT=DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static ActivityLog sharedInstance;
+    private final LinkedList<String> history=new LinkedList<>();
+    public ActivityLog(){Database.initialize();loadHistoryFromDatabase();}
+    public ActivityLog(String ignoredLegacyPath){this();}
+    public static synchronized ActivityLog getInstance(){if(sharedInstance==null)sharedInstance=new ActivityLog();return sharedInstance;}
 
-    private final LinkedList<String> history = new LinkedList<>();
-    private final String filePath;
-
-    public ActivityLog() {
-        this(FileManager.ACTIVITY_LOG_FILE);
+    public synchronized void log(String type,String details){
+        LocalDateTime now=LocalDateTime.now();
+        String entry=now.format(FORMAT)+" | "+type+" | "+details;
+        history.addLast(entry);if(history.size()>MAX_HISTORY_IN_MEMORY)history.removeFirst();
+        try(Connection c=Database.getConnection();PreparedStatement p=c.prepareStatement("INSERT INTO activity_logs(event_type,details,created_at) VALUES(?,?,?)")){
+            p.setString(1,type);p.setString(2,details);p.setTimestamp(3,Timestamp.valueOf(now));p.executeUpdate();
+        }catch(SQLException e){System.err.println("Activity log save failed: "+e.getMessage());}
     }
-
-    public ActivityLog(String filePath) {
-        this.filePath = filePath;
-        FileManager.createFile(filePath);
-        loadHistoryFromFile();
+    public void log(String message){log("INFO",message);}
+    public void logDeviceAdded(int id,String name){log("DEVICE_ADDED",name+" (ID "+id+") added");}
+    public void logDeviceRemoved(int id){log("DEVICE_REMOVED","Device ID "+id+" removed");}
+    public void logDeviceOn(int id,String name){log("DEVICE_ON",name+" (ID "+id+") turned ON");}
+    public void logDeviceOff(int id,String name){log("DEVICE_OFF",name+" (ID "+id+") turned OFF");}
+    public void logSensorUpdated(String name,double reading){log("SENSOR_UPDATE",name+" reading = "+reading);}
+    public void logAutomationTriggered(String name){log("AUTOMATION","Rule triggered: "+name);}
+    public void logEnergyReportGenerated(){log("ENERGY_REPORT","Energy report generated");}
+    public void logBackupCreated(String name){log("BACKUP_CREATED","Backup "+name);}
+    public void logDataRestored(String name){log("DATA_RESTORED","Data restored from "+name);}
+    public synchronized List<String> getRecent(int count){List<String>a=new ArrayList<>();ListIterator<String>i=history.listIterator(history.size());while(i.hasPrevious()&&a.size()<count)a.add(i.previous());return a;}
+    public synchronized int getHistorySize(){return history.size();}
+    public List<String> search(String keyword){
+        List<String>a=new ArrayList<>();
+        try(Connection c=Database.getConnection();PreparedStatement p=c.prepareStatement("SELECT event_type,details,created_at FROM activity_logs WHERE LOWER(event_type) LIKE ? OR LOWER(details) LIKE ? ORDER BY log_id DESC")){
+            String k="%"+keyword.toLowerCase()+"%";p.setString(1,k);p.setString(2,k);
+            try(ResultSet r=p.executeQuery()){while(r.next())a.add(r.getTimestamp("created_at").toLocalDateTime().format(FORMAT)+" | "+r.getString(1)+" | "+r.getString(2));}
+        }catch(SQLException e){System.err.println(e.getMessage());}return a;
     }
-
-    /** One shared log for the whole application. */
-    public static synchronized ActivityLog getInstance() {
-        if (sharedInstance == null) {
-            sharedInstance = new ActivityLog();
-        }
-        return sharedInstance;
-    }
-
-    // ------------------------------------------------------------- LOGGING
-
-    public synchronized void log(String eventType, String details) {
-        String entry = LocalDateTime.now().format(TIME_FORMAT) + " | " + eventType + " | " + details;
-
-        history.addLast(entry);
-        if (history.size() > MAX_HISTORY_IN_MEMORY) {
-            history.removeFirst();
-        }
-        FileManager.appendLine(filePath, entry);
-    }
-
-    /** Overloaded: general message with type INFO. */
-    public void log(String message) {
-        log("INFO", message);
-    }
-
-    public void logDeviceAdded(int deviceId, String deviceName) {
-        log("DEVICE_ADDED", deviceName + " (ID " + deviceId + ") added");
-    }
-
-    public void logDeviceRemoved(int deviceId) {
-        log("DEVICE_REMOVED", "Device ID " + deviceId + " removed");
-    }
-
-    public void logDeviceOn(int deviceId, String deviceName) {
-        log("DEVICE_ON", deviceName + " (ID " + deviceId + ") turned ON");
-    }
-
-    public void logDeviceOff(int deviceId, String deviceName) {
-        log("DEVICE_OFF", deviceName + " (ID " + deviceId + ") turned OFF");
-    }
-
-    public void logSensorUpdated(String sensorName, double reading) {
-        log("SENSOR_UPDATE", sensorName + " reading = " + reading);
-    }
-
-    public void logAutomationTriggered(String ruleName) {
-        log("AUTOMATION", "Rule triggered: " + ruleName);
-    }
-
-    public void logEnergyReportGenerated() {
-        log("ENERGY_REPORT", "Energy report generated");
-    }
-
-    public void logBackupCreated(String backupName) {
-        log("BACKUP_CREATED", "Backup " + backupName);
-    }
-
-    public void logDataRestored(String backupName) {
-        log("DATA_RESTORED", "Data restored from " + backupName);
-    }
-
-    // ------------------------------------------------------------- READING
-
-    /** The newest n entries, newest first (uses a ListIterator going backwards). */
-    public synchronized List<String> getRecent(int count) {
-        List<String> recent = new ArrayList<>();
-        ListIterator<String> iterator = history.listIterator(history.size());
-
-        while (iterator.hasPrevious() && recent.size() < count) {
-            recent.add(iterator.previous());
-        }
-        return recent;
-    }
-
-    public synchronized int getHistorySize() {
-        return history.size();
-    }
-
-    /** Searches the saved log FILE (not just memory). */
-    public List<String> search(String keyword) {
-        return FileManager.searchLines(filePath, keyword);
-    }
-
-    public void displayRecent(int count) {
-        List<String> recent = getRecent(count);
-        System.out.println("\n===== ACTIVITY LOG (latest " + count + ") =====");
-        if (recent.isEmpty()) {
-            System.out.println("No activity recorded yet.");
-            return;
-        }
-        for (String entry : recent) {
-            System.out.println(entry);
-        }
-    }
-
-    /** Loads the last saved entries so the log continues after a restart. */
-    private synchronized void loadHistoryFromFile() {
+    public void displayRecent(int count){List<String>a=getRecent(count);System.out.println("\n===== ACTIVITY LOG (latest "+count+") =====");if(a.isEmpty()){System.out.println("No activity recorded yet.");return;}for(String x:a)System.out.println(x);}
+    private synchronized void loadHistoryFromDatabase(){
         history.clear();
-        for (String line : FileManager.readLines(filePath)) {
-            history.addLast(line);
-            if (history.size() > MAX_HISTORY_IN_MEMORY) {
-                history.removeFirst();
-            }
-        }
+        try(Connection c=Database.getConnection();PreparedStatement p=c.prepareStatement("SELECT event_type,details,created_at FROM activity_logs ORDER BY log_id DESC LIMIT ?")){
+            p.setInt(1,MAX_HISTORY_IN_MEMORY);try(ResultSet r=p.executeQuery()){List<String>rev=new ArrayList<>();while(r.next())rev.add(r.getTimestamp("created_at").toLocalDateTime().format(FORMAT)+" | "+r.getString(1)+" | "+r.getString(2));Collections.reverse(rev);history.addAll(rev);}
+        }catch(SQLException e){System.err.println("Loading activity log failed: "+e.getMessage());}
     }
 }

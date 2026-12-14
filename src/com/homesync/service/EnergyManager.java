@@ -10,28 +10,16 @@ import java.util.Set;
 
 import com.homesync.model.Device;
 import com.homesync.model.EnergyRecord;
-import com.homesync.utils.FileManager;
+import com.homesync.data.Database;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.LocalDateTime;
 
-/**
- * EnergyManager - keeps all simulated energy records.
- *
- * Collections:
- *   ArrayList<EnergyRecord>        - every record in order
- *   HashMap<Integer, Double>       - total kWh per device ID (device-wise energy)
- *
- * Multithreading:
- *   * A background "EnergyMonitor" thread (MonitorTask) adds records for every
- *     device that is ON, while the user keeps using the menu.
- *   * The menu thread and the monitor thread share the same lists, so every
- *     method that touches them is "synchronized" (prevents race conditions).
- *
- * Simple methods for other modules:
- *   recordUsage(device, hours), getTotalEnergy(), getEnergyForDevice(id)
- */
 public class EnergyManager {
 
-    // Typical power ratings (watts) used because Device has no wattage field.
-    // They can be changed at run time with setPowerRating(...).
     private static final double LIGHT_WATTS = 12.0;   // LED bulb
     private static final double AC_WATTS = 1500.0;    // 1.5 ton split AC
     private static final double FAN_WATTS = 75.0;     // ceiling fan
@@ -109,8 +97,7 @@ public class EnergyManager {
         try {
             snapshot = new ArrayList<>(deviceManager.getDevices());
         } catch (ConcurrentModificationException | ArrayIndexOutOfBoundsException e) {
-            // The menu thread changed the device list while we were copying it.
-            // Skip this tick; the next tick will work.
+
             return 0;
         }
 
@@ -202,49 +189,58 @@ public class EnergyManager {
         deviceEnergy.clear();
     }
 
-    // --------------------------------------------------------- FILE STORAGE
+    // --------------------------------------------------------- JDBC STORAGE
 
-    /** Saves all records to data/energy_records.csv. */
+    /** Saves all in-memory energy records to MySQL. */
     public synchronized boolean saveToFile() {
-        List<String> lines = new ArrayList<>();
-        for (EnergyRecord record : records) {
-            lines.add(record.toCsvLine());
+        String sql = "INSERT INTO energy_records(device_id,device_name,power_watts,hours_used,energy_kwh,recorded_at) VALUES(?,?,?,?,?,?)";
+        try (Connection c = Database.getConnection()) {
+            c.setAutoCommit(false);
+            try (PreparedStatement clear = c.prepareStatement("DELETE FROM energy_records")) {
+                clear.executeUpdate();
+            }
+            try (PreparedStatement p = c.prepareStatement(sql)) {
+                for (EnergyRecord r : records) {
+                    p.setInt(1, r.getDeviceId());
+                    p.setString(2, r.getDeviceName());
+                    p.setDouble(3, r.getPowerWatts());
+                    p.setDouble(4, r.getHoursUsed());
+                    p.setDouble(5, r.getEnergyKwh());
+                    p.setTimestamp(6, Timestamp.valueOf(r.getTimestamp()));
+                    p.addBatch();
+                }
+                p.executeBatch();
+                c.commit();
+                return true;
+            } catch (SQLException e) {
+                c.rollback();
+                throw e;
+            }
+        } catch (SQLException e) {
+            System.err.println("Saving energy records failed: " + e.getMessage());
+            return false;
         }
-        return FileManager.writeLines(FileManager.ENERGY_FILE, lines);
     }
 
-    /** Replaces memory with the saved records. Invalid and duplicate lines are skipped. */
+    /** Loads energy records from MySQL and rebuilds the in-memory totals. */
     public synchronized int loadFromFile() {
         clearRecords();
-        Set<String> seen = new HashSet<>();
-        int skipped = 0;
-
-        for (String line : FileManager.readLines(FileManager.ENERGY_FILE)) {
-            try {
-                EnergyRecord record = EnergyRecord.fromCsvLine(line);
-                if (seen.add(record.toCsvLine())) {   // add() is false for a duplicate
-                    addRecord(record);
-                } else {
-                    skipped++;
-                }
-            } catch (IllegalArgumentException e) {
-                skipped++;
+        String sql = "SELECT device_id,device_name,power_watts,hours_used,recorded_at FROM energy_records ORDER BY record_id";
+        try (Connection c = Database.getConnection();
+             PreparedStatement p = c.prepareStatement(sql);
+             ResultSet r = p.executeQuery()) {
+            while (r.next()) {
+                EnergyRecord record = new EnergyRecord(r.getInt("device_id"), r.getString("device_name"),
+                    r.getDouble("power_watts"), r.getDouble("hours_used"),
+                    r.getTimestamp("recorded_at").toLocalDateTime());
+                addRecord(record);
             }
-        }
-
-        if (skipped > 0) {
-            System.out.println("Energy file: skipped " + skipped + " invalid or duplicate record(s).");
+        } catch (SQLException | IllegalArgumentException e) {
+            System.err.println("Loading energy records failed: " + e.getMessage());
         }
         return records.size();
     }
 
-    // ----------------------------------------------- BACKGROUND MONITORING
-
-    /**
-     * Starts the background monitoring thread.
-     * Every intervalMillis the thread adds simulatedHoursPerTick hours of
-     * usage for each device that is ON (simulation - not real metering).
-     */
     public boolean startMonitoring(DeviceManager deviceManager, long intervalMillis,
                                    double simulatedHoursPerTick) {
         if (deviceManager == null || intervalMillis <= 0 || simulatedHoursPerTick <= 0) {
@@ -338,11 +334,7 @@ public class EnergyManager {
 
     // -------------------------------------------------- THREAD DEMONSTRATION
 
-    /**
-     * Demonstrates a race condition. Two threads count "meter pulses" on one
-     * shared counter. Round 1 has no protection and loses updates; round 2 uses
-     * synchronized and always gives the correct answer.
-     */
+
     public void demonstrateRaceCondition() {
         final int pulsesPerThread = 200000;
         int expected = 2 * pulsesPerThread;

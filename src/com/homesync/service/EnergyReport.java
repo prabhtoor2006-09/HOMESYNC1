@@ -5,10 +5,7 @@ import com.homesync.utils.TariffCalculator;
 import java.util.List;
 import java.util.Map;
 
-/**
- * EnergyReport - builds and prints the energy report.
- * It only READS data from EnergyManager and uses TariffCalculator for cost.
- */
+
 public class EnergyReport {
 
     private final EnergyManager energyManager;
